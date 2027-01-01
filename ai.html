@@ -1086,7 +1086,7 @@ async function coupangItem(url){
  for(const path of ['/lookup','/share']){
  try{
  const p=await requestStudio(path,{url})
- if(!valid(p))continue
+ if(!valid(p))continue; if(p.registered)return {...p,url,source:'직접 등록한 상품명 · 가격과 사진 미확인'}
  const images=[...new Set([...(p.images||[]),p.image].filter(v=>typeof v==='string'&&v.startsWith('data:image/')))]
  direct={...p,url,source:'쿠팡',price:typeof p.price==='number'?p.price.toLocaleString('ko-KR')+'원':p.price||'',description:p.description||'',images}
  if(images.length>1)return direct
@@ -1733,7 +1733,7 @@ async function designPage(){
 }
 $('artOn').onchange=()=>{if(doc.plan){doc.plan.art=$('artOn').checked;draw();pick(false)}}
 let selected=[],cached=null
-const sourceUrl=()=>($('material').value.match(/https?:\/\/[^\s<>"'\u3000]+/i)?.[0]||'').replace(/[),.>\]]+$/,'').replace(/^http:/i,'https:')
+const sourceUrl=()=>extractShopURL($('material').value)
 function refreshInput(){
  if(document.getElementById("photoList"))showPhotoPlan()
  const url=sourceUrl()
@@ -1776,12 +1776,12 @@ $('autobox').querySelector('p').textContent='상품 정보를 확인한 뒤 상�
 let linkEpoch=0,linkTask=null,linkTimer
 function resetLink(){
  clearTimeout(linkTimer);linkEpoch++;cached=null;linkTask=null
- linkCard.hidden=true;$('linkData').hidden=true;$('linkPhotos').replaceChildren()
+ fallbackBox.hidden=true;fallbackText.value='';capture.value='';linkCard.hidden=true;$('linkData').hidden=true;$('linkPhotos').replaceChildren()
  renderStage()
 }
 function productUrl(){
  const val=$('material').value.trim()
- return parse(val).list.length?'':sourceUrl()
+ return parse(val).list.length && !/^https?:/i.test(val)?'':sourceUrl()
 }
 function updateLink(){
  resetLink();$('autoMsg').textContent='';$('sourceNote').textContent='';refreshInput()
@@ -1789,7 +1789,7 @@ function updateLink(){
  if(!key)return
  linkCard.hidden=false;linkCard.removeAttribute('data-error')
  $('linkState').textContent='링크 내용을 확인하고 있습니다…'
- linkTimer=setTimeout(()=>readProduct().catch(()=>{}),450)
+ scheduleProduct(key)
 }
 $('material').oninput=updateLink
 async function readProduct(){
@@ -1807,7 +1807,7 @@ async function readProduct(){
  try{
  const u=new URL(key)
  if(u.protocol!=='https:'||u.username||u.password)throw Error('공개 상품 주소를 확인하세요.')
- const p=await lookupSource(key)
+ const p=await resolveProduct(key)
  if(!current())throw Error('링크가 변경되었습니다.')
  if(!p?.name?.trim()||/access denied|captcha|사용권한|로그인 필요|페이지를 찾을 수 없/i.test(p.name))throw Error('상품 정보를 확인할 수 없습니다.')
  const info={...p,key,name:p.name.trim(),images:p.images||[],description:p.description||'',source:p.source||u.hostname}
@@ -1825,7 +1825,7 @@ async function readProduct(){
  linkCard.setAttribute('data-error','')
  $('linkState').textContent='상품 확인 실패 · '+(e instanceof TypeError?'주소와 연결 상태를 확인하세요.':e.message)
  $('linkData').hidden=true
- $('autoDesign').textContent='링크 다시 확인'
+ offerFallback(key)
  }
  throw e
  }finally{if(linkTask===task)linkTask=null}
@@ -1906,7 +1906,7 @@ async function runScript(confirmed){
  }
  if(files.length){await placeFiles(files);if(!doc.plan)await designPage()}
  else await designPage()
- if(doc.plan){selected=[];cached=null;if(!confirmed){$('material').value='';resetLink()}refreshInput()}
+ if(doc.plan){selected=[];cached=null;if(!confirmed||confirmed.key){$('material').value='';resetLink()}refreshInput()}
  }catch(e){$('autoMsg').textContent=e.message||'다시 시도해 주세요.'}finally{finishJob()}
 }
 const cineMenu=document.createElement('details')
@@ -2872,6 +2872,94 @@ if(accessKey)fetch('/status',{method:'POST',headers:{'Content-Type':'application
 else offline()
 $('back').textContent='기본 편집기'
 $('back').onclick=()=>location.href='./'
+
+function extractShopURL(text){
+ const match=text.replace(/&amp;/gi,'&').match(/(?:https?:\/\/|(?:^|[\s[(])(?=(?:(?:www|m|link)\.)?coupang\.com\/))[^\s<>"'\u3000\]]+/i)
+ if(!match)return ''
+ let raw=match[0].trim().replace(/^[[(]/,'').replace(/[),.。〉]+$/,'')
+ if(!/^https?:/i.test(raw))raw='https://'+raw
+ try{
+ const u=new URL(raw)
+ if(u.username||u.password||u.port)return ''
+ u.protocol='https:'
+ if(isCoupang(u.href)&&/^\/(?:vp|vm)\/products\/\d+\/?$/.test(u.pathname)){
+ const params=new URLSearchParams()
+ for(const k of ['itemId','vendorItemId'])if(u.searchParams.has(k))params.set(k,u.searchParams.get(k))
+ u.search=params.toString();u.hash=''
+ }
+ return u.href
+ }catch{return ''}
+}
+const fallbackBox=document.createElement('div')
+fallbackBox.hidden=true
+fallbackBox.innerHTML='<textarea rows="2" placeholder="상품명과 옵션 또는 복사한 설명을 입력하세요" aria-label="상품 정보 보충"></textarea><label>상품 화면 캡처로 읽기<input type="file" accept="image/*"></label>'
+linkCard.append(fallbackBox)
+const fallbackText=fallbackBox.querySelector('textarea'),capture=fallbackBox.querySelector('input')
+const storedKey=key=>'pagekit-product-v1:'+key
+function offerFallback(key){
+ if(!isCoupang(key))return
+ fallbackBox.hidden=false
+ $('linkState').textContent='쿠팡에서 정보를 읽지 못했어요. 상품명이나 캡처를 추가하면 이 링크로 시안을 만들 수 있어요.'
+ $('autoDesign').textContent='1차 시안 만들기'
+}
+async function resolveProduct(key){
+ if(!isCoupang(key))return lookupSource(key)
+ let info
+ try{info=JSON.parse(localStorage.getItem(storedKey(key)))}catch{}
+ if(info?.name)return {...info,url:key,images:[],source:'이 브라우저에 등록한 상품명'}
+ try{return await lookupSource(key)}catch(e){
+ if(key!==productUrl())throw e
+ const lines=$('material').value.split(/\n/).map(s=>s.trim()).filter(s=>s&&!extractShopURL(s)&&!/^쿠팡을 추천합니다|^쿠팡 추천|^쿠팡!/.test(s))
+ if(!lines.length||lines[0].length<2)throw e
+ return {url:key,name:lines[0].slice(0,120),description:lines.slice(1).join(' '),source:'붙여넣은 상품 정보',images:[]}
+ }
+}
+let creatingLink=null
+function scheduleProduct(key){
+ const epoch=linkEpoch
+ linkTimer=setTimeout(async()=>{
+ if(epoch!==linkEpoch||phase()!==1)return
+ if(isCoupang(key)&&!/^\/(?:vp|vm)\/products\/\d+\/?$|^\/a\/[^/]+/.test(new URL(key).pathname)){
+ offerFallback(key);return
+ }
+ await startLinkedDraft()
+ },850)
+}
+async function startLinkedDraft(){
+ const key=productUrl(),epoch=linkEpoch,original=doc
+ if(!key||creatingLink===epoch||phase()!==1)return
+ clearTimeout(linkTimer);creatingLink=epoch
+ const current=()=>epoch===linkEpoch&&original===doc&&key===productUrl()&&phase()===1
+ try{
+ let p
+ if(!fallbackBox.hidden){
+ const text=fallbackText.value.trim(),file=capture.files[0]
+ if(!file&&!text){fallbackText.focus();return}
+ 
+ if(file){
+ waitForJob('상품 화면에서 이름과 옵션을 확인하고 있습니다')
+ const data=await requestStudio('/paste',{text,photo:(await prepare(file)).thumb})
+ if(!data.name)throw Error('캡처에서 상품명을 찾지 못했어요. 상품명을 입력하세요.')
+ p={...data,description:[data.description,data.features].filter(Boolean).join(' · ')}
+ }else p={name:text.split('\n')[0].slice(0,120),description:text}
+ p={...p,key,url:key,images:[],source:file?'상품 캡처':'직접 입력한 상품 정보'}
+ if(current())try{localStorage.setItem(storedKey(key),JSON.stringify({name:p.name,description:p.description}))}catch{}
+ }else p=await readProduct()
+ if(!current())return
+ 
+ await runDesign(p)
+ if(phase()===2){
+ $('sourceNote').textContent=p.source+(p.images.length?' · 상품 사진 '+p.images.length+'장':' · 원본 사진 없음 · 사진 추가로 보완하세요')
+ }
+ }catch(e){if(current()&&(!fallbackBox.hidden||!linkCard.hasAttribute('data-error')))$('autoMsg').textContent=e.message}
+ finally{if(creatingLink===epoch&&epoch===linkEpoch&&original===doc&&!fallbackBox.hidden)finishJob();if(creatingLink===epoch)creatingLink=null}
+}
+$('autoDesign').onclick=()=>phase()===1&&productUrl()?startLinkedDraft():runDesign(null)
+$('material').addEventListener('keydown',e=>{
+ if(e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&productUrl()){e.preventDefault();startLinkedDraft()}
+})
+$('autobox').querySelector('p').textContent='상품 링크를 붙여넣으면 정보를 확인하고 AI로 1차 시안을 만듭니다.'
+
 
 const aiShare=document.createElement('button')
 aiShare.textContent='AI 공유'
