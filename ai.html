@@ -1079,32 +1079,7 @@ async function lookupSource(url){
  if(!isCoupang(url))return requestStudio('/share',{url})
  return coupangItem(url)
 }
-async function coupangItem(url){
- const u=new URL(url),id=u.searchParams.get('vendorItemId')
- const valid=p=>p?.name&&!/쿠팡!$|사용권한|접근 제한|Access Denied|권한이 없/i.test(p.name)
- let direct
- for(const path of ['/lookup','/share']){
- try{
- const p=await requestStudio(path,{url})
- if(!valid(p))continue; if(p.registered)return {...p,url,source:'직접 등록한 상품명 · 가격과 사진 미확인'}
- const images=[...new Set([...(p.images||[]),p.image].filter(v=>typeof v==='string'&&v.startsWith('data:image/')))]
- direct={...p,url,source:'쿠팡',price:typeof p.price==='number'?p.price.toLocaleString('ko-KR')+'원':p.price||'',description:p.description||'',images}
- if(images.length>1)return direct
- }catch{}
- }
- if(direct?.images.length)return direct
- if(/^\d{6,16}$/.test(id||'')&&/\/products\/\d+/.test(u.pathname)){
- const sourceURL='https://jigeumsa.com/product/'+id
- try{
- const q=await requestStudio('/share',{url:sourceURL})
- if(q.url!==sourceURL||!valid(q)||!q.images?.length||/지금사|찾을 수 없|오류/.test(q.name))throw Error()
- const price=q.description?.match(/확인\s*₩\s*([0-9,]+)/)?.[1]
- return {url,name:q.name,price:'',referencePrice:price?price+'원':'',images:q.images,description:'',source:'지금사 · 쿠팡 판매 옵션 '+id,sourceURL}
- }catch{}
- }
- if(direct)return direct
- throw Error('쿠팡 조회가 제한됐습니다. vendorItemId가 포함된 상품 상세 주소를 넣거나 상품 정보와 사진을 직접 추가하세요.')
-}
+async function coupangItem(url){return importCoupang(url)}
 function studioArt(){
  const plan=doc.plan
  paper.classList.toggle('decorated',!!plan?.art)
@@ -2569,7 +2544,7 @@ function renderStage(){
  stageInfo.textContent=n===1?'빈 템플릿은 1 템플릿을 눌러 만드세요. 상품 설명만으로도 시작할 수 있어요.':n===2?'문구와 사진을 확인하세요. 일반 제작으로 연출 이미지와 전체 디자인을 만듭니다.':doc.firstDraft?'일반 제작 완료 · 2번을 눌러 1차 시안으로 돌아갈 수 있어요.':'일반 제작 완료 · 문구를 수정하고 저장할 수 있어요.'
  if(n===3)stageInfo.textContent='글자를 누르면 문구와 글씨체, 크기, 색상을 바꿀 수 있어요. 사진도 각각 교체할 수 있어요.'
  if(n===3&&doc.sceneCount)stageInfo.textContent+=' AI 연출 이미지 '+doc.sceneCount+'장 · 실제 상품과 비교해 주세요.'
- $('material').hidden=n!==1
+ $('material').hidden=n!==1;const next=document.getElementById('nextProduct');if(next)next.hidden=n===1
  $('pickMany').hidden=n===3
  $('autoDesign').textContent=n===1?'1차 시안 만들기':n===2?'AI 최종 제작 · 일반 제작':doc.firstDraft?'1차 시안으로 돌아가기':'새 템플릿 만들기'
  $('autoDesign').style.gridColumn=n===3?'1/-1':''
@@ -2904,11 +2879,12 @@ function offerFallback(key){
 }
 async function resolveProduct(key){
  if(!isCoupang(key))return lookupSource(key)
+ try{return await lookupSource(key)}catch(e){
+ if(key!==productUrl())throw e
  let info
  try{info=JSON.parse(localStorage.getItem(storedKey(key)))}catch{}
  if(info?.name)return {...info,url:key,images:[],source:'이 브라우저에 등록한 상품명'}
- try{return await lookupSource(key)}catch(e){
- if(key!==productUrl())throw e
+
  const lines=$('material').value.split(/\n/).map(s=>s.trim()).filter(s=>s&&!extractShopURL(s)&&!/^쿠팡을 추천합니다|^쿠팡 추천|^쿠팡!/.test(s))
  if(!lines.length||lines[0].length<2)throw e
  return {url:key,name:lines[0].slice(0,120),description:lines.slice(1).join(' '),source:'붙여넣은 상품 정보',images:[]}
@@ -2919,9 +2895,6 @@ function scheduleProduct(key){
  const epoch=linkEpoch
  linkTimer=setTimeout(async()=>{
  if(epoch!==linkEpoch||phase()!==1)return
- if(isCoupang(key)&&!/^\/(?:vp|vm)\/products\/\d+\/?$|^\/a\/[^/]+/.test(new URL(key).pathname)){
- offerFallback(key);return
- }
  await startLinkedDraft()
  },850)
 }
@@ -2949,7 +2922,7 @@ async function startLinkedDraft(){
  
  await runDesign(p)
  if(phase()===2){
- $('sourceNote').textContent=p.source+(p.images.length?' · 상품 사진 '+p.images.length+'장':' · 원본 사진 없음 · 사진 추가로 보완하세요')
+ $('sourceNote').textContent=p.source+(p.referencePrice?' · 참고가 '+p.referencePrice+' · 현재가 확인 필요':'')+(p.images.length?' · 상품 사진 '+p.images.length+'장':' · 원본 사진 없음 · 사진 추가로 보완하세요')
  }
  }catch(e){if(current()&&(!fallbackBox.hidden||!linkCard.hasAttribute('data-error')))$('autoMsg').textContent=e.message}
  finally{if(creatingLink===epoch&&epoch===linkEpoch&&original===doc&&!fallbackBox.hidden)finishJob();if(creatingLink===epoch)creatingLink=null}
@@ -2959,6 +2932,36 @@ $('material').addEventListener('keydown',e=>{
  if(e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&productUrl()){e.preventDefault();startLinkedDraft()}
 })
 $('autobox').querySelector('p').textContent='상품 링크를 붙여넣으면 정보를 확인하고 AI로 1차 시안을 만듭니다.'
+
+async function importCoupang(url){
+ const item=await requestStudio('/lookup',{url})
+ if(!item.name?.trim())throw Error('쿠팡 상품을 확인하지 못했어요.')
+ const images=[...new Set([...(item.images||[]),item.image].filter(x=>typeof x==='string'&&x.startsWith('data:image/')))]
+ return {...item,url,images,price:typeof item.price==='number'?item.price.toLocaleString('ko-KR')+'원':item.price||'',source:item.source||'쿠팡'}
+}
+const nextProduct=document.createElement('input')
+nextProduct.id='nextProduct'
+nextProduct.placeholder='새 상품 링크 붙여넣기'
+nextProduct.setAttribute('aria-label',nextProduct.placeholder)
+nextProduct.type='url'
+nextProduct.hidden=true
+nextProduct.style.cssText='box-sizing:border-box;width:100%;padding:10px;border:1px solid #ccd8e1;border-radius:9px;margin:4px 0'
+$('material').before(nextProduct)
+let nextTimer
+nextProduct.oninput=()=>{
+ clearTimeout(nextTimer)
+ const url=extractShopURL(nextProduct.value)
+ if(!url)return
+ nextTimer=setTimeout(async()=>{
+ if(phase()===1||nextProduct.disabled||$('working').open)return
+ if(!confirm('현재 시안을 새 상품으로 바꿀까요? 저장하지 않은 편집 내용은 사라집니다.')){nextProduct.value='';return}
+ selected=[]
+ load({raw:'01 첫 화면\n상품 설명과 사진을 추가해 주세요',welcome:true})
+ nextProduct.value=''
+ $('material').value=url
+ updateLink()
+ },850)
+}
 
 
 const aiShare=document.createElement('button')
